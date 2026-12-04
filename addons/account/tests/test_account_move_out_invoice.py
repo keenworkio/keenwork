@@ -150,6 +150,17 @@ class TestAccountMoveOutInvoiceOnchanges(AccountTestInvoicingCommon):
         with self.assertRaisesRegex(UserError, 'lock date'):
             inv.line_ids.tax_tag_ids = tax_tag.ids
 
+    def test_taxes_legal_notes_translated(self):
+        self.env['res.lang']._activate_lang('fr_FR')
+        tax = self.tax_sale_a
+        tax.invoice_legal_notes = '<p>English note</p>'
+        tax.update_field_translations('invoice_legal_notes', {'fr_FR': {'English note': 'Note en français'}})
+        invoices = self.init_invoice('out_invoice', products=self.product_a) + self.init_invoice('out_invoice', products=self.product_a)
+
+        # Both invoices are computed at once in French, as when a batch of invoices is rendered
+        self.assertEqual(invoices.with_context(lang='fr_FR').mapped('taxes_legal_notes'), ['<p>Note en français</p>'] * 2)
+        self.assertEqual(invoices[1].with_context(lang='en_US').taxes_legal_notes, '<p>English note</p>')
+
     def test_invoice_default_sale_person(self):
         """ Test public user won't be assigned as invoice salesman
         """
@@ -4184,6 +4195,20 @@ class TestAccountMoveOutInvoiceOnchanges(AccountTestInvoicingCommon):
             )
             for message in invalid_invoice_2.message_ids))
 
+    def test_post_invoice_without_product_line(self):
+        invoice = self.env['account.move'].create({
+            'move_type': 'out_invoice',
+            'partner_id': self.partner_a.id,
+            'invoice_date': '2023-01-01',
+            'invoice_line_ids': [Command.create({
+                'display_type': 'line_note',
+                'name': 'Phase 1',
+            })],
+        })
+        with self.assertRaisesRegex(UserError, "Even magicians can't post nothing!"):
+            invoice.action_post()
+        self.assertEqual(invoice.state, 'draft')
+
     def test_no_taxes_on_payment_term_line(self):
         ''' No tax should be set on payment_term lines'''
 
@@ -4861,6 +4886,21 @@ class TestAccountMoveOutInvoiceOnchanges(AccountTestInvoicingCommon):
         expected_fr = f"<p>Conditions générales : {baseurl}</p>"
         self.assertEqual(invoice.narration, expected_fr)
 
+    def test_narration_kept_on_posted_invoice_on_partner_language_change(self):
+        """Ensure a posted invoice keeps its narration when partner.lang changes."""
+        self.env['ir.config_parameter'].sudo().set_param('account.use_invoice_terms', True)
+        self.env['res.lang']._activate_lang('fr_FR')
+        self.env.company.terms_type = 'html'
+        self.partner_a.lang = 'en_US'
+        invoice = self._create_invoice(partner_id=self.partner_a, post=True)
+        baseurl = self.env.company.get_base_url() + '/terms'
+        expected_en = f"<p>Terms &amp; Conditions: {baseurl}</p>"
+        self.assertEqual(invoice.narration, expected_en)
+
+        self.partner_a.lang = 'fr_FR'
+
+        self.assertEqual(invoice.narration, expected_en, "A posted invoice must keep the terms it was issued with")
+
     def test_multiple_currency_change(self):
         """
         Test amount currency and balance are correctly recomputed when switching currency multiple times
@@ -5046,6 +5086,46 @@ class TestAccountMoveOutInvoiceOnchanges(AccountTestInvoicingCommon):
             {'balance': -851053.94},
             {'balance': 851053.94},
         ])
+
+    def test_posted_invoice_amount_residual_from_payment_term_lines(self):
+        """ The amount due of a posted invoice must be the open balance of its payment term lines, even when
+        the totals recomputed from the invoice lines no longer match the journal items (here, because the tax
+        rounding method changed after posting). Otherwise a fully paid invoice ends up partially paid. """
+        self.env.company.tax_calculation_rounding_method = 'round_per_line'
+        invoice = self._create_invoice(
+            invoice_line_ids=[
+                self._prepare_invoice_line(price_unit=10.0, discount=0.04, tax_ids=self.tax_sale_a)
+                for _i in range(3)
+            ],
+            post=True,
+        )
+        # Rounded per line: 3 * 10.00 + 3 * 1.50 = 34.50
+        self.assertEqual(invoice.amount_total, 34.5)
+
+        # Rounded globally, the same lines only amount to 29.99 + 4.50 = 34.49
+        self.env.company.tax_calculation_rounding_method = 'round_globally'
+        self.env.invalidate_all()
+        self.assertEqual(invoice.tax_totals['total_amount_currency'], 34.49)
+
+        self._register_payment(invoice)
+        self.assertRecordValues(invoice, [{
+            'amount_total': 34.5,
+            'amount_residual': 0.0,
+            'amount_residual_signed': 0.0,
+            'payment_state': invoice._get_invoice_in_payment_state(),
+        }])
+
+    def test_draft_invoice_amount_residual_follows_unsaved_lines(self):
+        """ The amount due of a draft invoice follows its lines before the record is saved. """
+        with Form(self.env['account.move'].with_context(default_move_type='out_invoice')) as move_form:
+            move_form.partner_id = self.partner_a
+            with move_form.invoice_line_ids.new() as line_form:
+                line_form.name = 'test line'
+                line_form.price_unit = 100.0
+                line_form.tax_ids.clear()
+                line_form.tax_ids.add(self.tax_sale_a)
+            self.assertEqual(move_form.tax_totals['total_amount_currency'], 115.0)
+            self.assertEqual(move_form.amount_residual, 115.0)
 
     def test_tax_recomputed_when_changing_base_lines(self):
         percent_tax = self.company_data['default_tax_sale']

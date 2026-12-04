@@ -172,6 +172,9 @@ class AccountEdiXmlCii(models.AbstractModel):
             tax_details['base_amount_currency'] += fixed_tax_details['tax_amount_currency']
             tax_details['base_amount'] += fixed_tax_details['tax_amount']
 
+        seller_extra_tax_registrations = []
+        if (stnr := invoice.company_id._get_l10n_de_stnr()):
+            seller_extra_tax_registrations.append({'scheme': 'FC', 'value': stnr})
         template_values = {
             **invoice._prepare_edi_vals_to_export(),
             'tax_details': tax_details,
@@ -192,6 +195,7 @@ class AccountEdiXmlCii(models.AbstractModel):
                 and invoice.purchase_order_reference else invoice.ref or invoice.name,
             'contract_reference': invoice.contract_reference if 'contract_reference' in invoice._fields and invoice.contract_reference else '',
             'document_context_id': "urn:cen.eu:en16931:2017#conformant#urn:factur-x.eu:1p0:extended",
+            'seller_extra_tax_registrations': seller_extra_tax_registrations,
         }
 
         # data used for IncludedSupplyChainTradeLineItem / SpecifiedLineTradeSettlement
@@ -275,13 +279,21 @@ class AccountEdiXmlCii(models.AbstractModel):
     # -------------------------------------------------------------------------
 
     def _import_retrieve_partner_vals(self, tree, role):
-        return {
+        res = {
             'vat': self._find_value(f".//ram:{role}/ram:SpecifiedTaxRegistration/ram:ID[string-length(text()) > 5]", tree),
             'name': self._find_value(f".//ram:{role}/ram:Name", tree),
             'phone': self._find_value(f".//ram:{role}/ram:DefinedTradeContact/ram:TelephoneUniversalCommunication/ram:CompleteNumber", tree),
             'email': self._find_value(f".//ram:{role}//ram:EmailURIUniversalCommunication/ram:URIID", tree),
             'postal_address': self._get_postal_address(tree, role),
         }
+        # Add country_code to vat to ensure we can find the partner
+        # Example: If vat=1234567V, it should be EU1234567V
+        # The country_code is important because the _import_retrieve_customer_from_vat()
+        # method will take it into account when searching for the partner, regardless
+        # of whether it is defined as 1234567V or EU1234567V
+        if res["country_code"] and res["country_code"] not in res["vat"]:
+            res["vat"] = f"{res['country_code']}{res['vat']}"
+        return res
 
     def _get_postal_address(self, tree, role):
         return {

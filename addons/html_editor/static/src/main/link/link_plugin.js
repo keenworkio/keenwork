@@ -99,7 +99,7 @@ async function fetchInternalMetaData(url) {
     }
 
     const result = await keepLastPromise
-        .add(fetch(urlParsed))
+        .add(fetch(urlParsed, { headers: { "Odoo-Link-Preview": "True" } }))
         .then((response) => response.text())
         .then(async (content) => {
             const html_parser = new window.DOMParser();
@@ -330,6 +330,7 @@ export class LinkPlugin extends Plugin {
         insert_line_break_element_overrides: this.handleInsertLineBreak.bind(this),
         delete_image_overrides: this.deleteImageLink.bind(this),
         delete_backward_overrides: withSequence(15, this.handleDeleteBackward.bind(this)),
+        delete_forward_overrides: withSequence(15, this.handleDeleteForward.bind(this)),
         double_click_overrides: this.doubleClickLinkOverrides.bind(this),
         triple_click_overrides: this.tripleClickButtonOverrides.bind(this),
 
@@ -355,9 +356,11 @@ export class LinkPlugin extends Plugin {
                 const clickedInsideNonEditableLink =
                     !linkEl.isContentEditable &&
                     !isContentEditable(closestElement(selection.anchorNode));
+                const selectionEntirelyInLink =
+                    linkEl.contains(selection.anchorNode) && linkEl.contains(selection.focusNode);
                 if (ev.ctrlKey || ev.metaKey) {
                     window.open(linkEl.href, "_blank");
-                } else if (clickedInsideNonEditableLink) {
+                } else if (clickedInsideNonEditableLink && !selectionEntirelyInLink) {
                     this.dependencies.selection.setSelection({
                         anchorNode: linkEl,
                         anchorOffset: 0,
@@ -1118,6 +1121,21 @@ export class LinkPlugin extends Plugin {
         );
         if (links.size) {
             for (const link of links) {
+                const styleClasses = [...link.classList].filter(
+                    (c) => !c.startsWith("btn") && !this.getResource("system_classes").includes(c)
+                );
+                const hasStyle = styleClasses.length || link.style.length;
+                if (hasStyle && isVisible(link)) {
+                    const span = this.document.createElement("span");
+                    link.after(span);
+                    cursors.update(callbacksForCursorUpdate.after(link, span));
+                    span.append(link);
+                    cursors.update(callbacksForCursorUpdate.append(span, link));
+                    span.classList.add(...styleClasses);
+                    if (link.style.length) {
+                        span.style.cssText = link.style.cssText;
+                    }
+                }
                 cursors.update(callbacksForCursorUpdate.unwrap(link));
                 unwrapContents(link);
             }
@@ -1135,7 +1153,7 @@ export class LinkPlugin extends Plugin {
     }
 
     updateFontSizedButtonClass(root) {
-        const buttons = selectElements(root, ".btn");
+        const buttons = [...selectElements(root, ".btn")];
         const parentButton = closestElement(root, ".btn");
         if (parentButton && parentButton !== root) {
             buttons.push(parentButton);
@@ -1457,6 +1475,28 @@ export class LinkPlugin extends Plugin {
         this.dependencies.selection.setSelection({
             anchorNode: startContainer.previousSibling,
             anchorOffset: startContainer.previousSibling.childNodes.length - 1,
+        });
+        return true;
+    }
+
+    handleDeleteForward({ startContainer, startOffset }) {
+        if (
+            startContainer?.nextSibling?.textContent !== "\uFEFF" ||
+            nodeSize(startContainer) !== startOffset
+        ) {
+            return;
+        }
+        const feff = startContainer.nextSibling;
+        if (!feff.nextSibling || feff.nextSibling.nodeName !== "A") {
+            return;
+        }
+        const link = feff.nextSibling;
+        if (!link?.matches(".btn")) {
+            return;
+        }
+        this.dependencies.selection.setSelection({
+            anchorNode: link.firstChild,
+            anchorOffset: 1,
         });
         return true;
     }

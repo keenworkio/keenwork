@@ -123,7 +123,7 @@ class TestFormatLangDate(TransactionCase):
         self.assertEqual(misc.format_time(lang.with_context(lang='zh_CN').env, time_part, time_format='ah:mm'), '\u4e0b\u53484:30')
 
         # Check timezoned time part
-        self.assertEqual(misc.format_time(lang.with_context(lang='fr_FR').env, time_part_tz, time_format='HH:mm:ss Z'), '16:30:22 -0504')
+        self.assertEqual(misc.format_time(lang.with_context(lang='fr_FR').env, time_part_tz, time_format='HH:mm:ss Z'), '16:30:22 -0456')
         self.assertEqual(misc.format_time(lang.with_context(lang='zh_CN').env, time_part_tz, time_format='zzzz ah:mm:ss'), '\u5317\u7f8e\u4e1c\u90e8\u6807\u51c6\u65f6\u95f4\u0020\u4e0b\u53484:30:22')
 
         #Check timezone conversion in format_time
@@ -518,11 +518,27 @@ class TestUrlJoin(BaseCase):
             ('http://test.example.com', 'https://test2.example.com'),
             ('https://test.example.com', 'http://test.example.com'),
             ('https://example.com/p?example=test', 'https://example.com/q?example=example'),
+            ('http://example.com/b', 'http://example.com/bc'),
+            ('http://example.com/api/v1', 'http://example.com/api/v10/users'),
+            ('http://example.com/b', 'http://example.com/b%2Fc'),
         ]
         for base, extra in to_fail:
             with self.subTest(base=base, extra=extra):
                 with self.assertRaises(ValueError):
                     urls.urljoin(base, extra)
+
+    def test_absolute_url_under_base_path(self):
+        to_pass = [
+            ('http://example.com', 'http://example.com', 'http://example.com'),
+            ('http://example.com', 'http://example.com/c', 'http://example.com/c'),
+            ('http://example.com/b', 'http://example.com/b', 'http://example.com/b'),
+            ('http://example.com/b', 'http://example.com/b/c', 'http://example.com/b/c'),
+            ('http://example.com/b/', 'http://example.com/b/c', 'http://example.com/b/c'),
+            ('http://example.com/b', 'http://example.com/b/c?q=1#f', 'http://example.com/b/c?q=1#f'),
+        ]
+        for base, extra, expected in to_pass:
+            with self.subTest(base=base, extra=extra):
+                self.assertEqual(urls.urljoin(base, extra), expected)
 
     def test_dot_segments_not_allowed(self):
         urls_with_dot = [

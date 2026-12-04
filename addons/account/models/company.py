@@ -352,10 +352,10 @@ class ResCompany(models.Model):
     def _compute_domestic_fiscal_position_id(self):
         for company in self:
             potential_domestic_fps = company.fiscal_position_ids.filtered_domain(
-            Domain('country_id', '=', company.country_id.id)
+            Domain('country_id', '=', company.account_fiscal_country_id.id)
             | Domain([
                     ('country_id', '=', False),
-                    ('country_group_id', 'in', company.country_id.country_group_ids.ids),
+                    ('country_group_id', 'in', company.account_fiscal_country_id.country_group_ids.ids),
                 ]),
             ).sorted(lambda x: x.country_id.id or float('inf')).sorted('sequence')
             company.domestic_fiscal_position_id = potential_domestic_fps[0] if potential_domestic_fps else False
@@ -983,10 +983,10 @@ class ResCompany(models.Model):
                 if template_code != 'generic_coa':
                     @self.env.cr.precommit.add
                     def try_loading(template_code=template_code, company=company):
-                        env['account.chart.template'].try_loading(
-                            template_code,
-                            env['res.company'].browse(company.id),
-                        )
+                        company = env['res.company'].browse(company.id)
+                        # A chart template may have been loaded since, e.g. when the country was set by `_load`
+                        if not company.chart_template:
+                            env['account.chart.template'].try_loading(template_code, company)
         return res
 
     def _existing_accounting(self) -> bool:

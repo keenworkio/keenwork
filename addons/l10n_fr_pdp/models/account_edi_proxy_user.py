@@ -34,6 +34,7 @@ PROCESS_CONDITION_CODE_TO_RESPONSE_CODE_PDP = MappingProxyType({
     '203': 'made_available',  # PA-R
     '204': 'in_hand',  # R (receiver)
     '205': 'AP',  # R
+    '206': 'partially_approved',  # R
     '207': 'contested',  # R
     '208': 'suspended',  # R
     '209': 'completed',  # S
@@ -41,7 +42,14 @@ PROCESS_CONDITION_CODE_TO_RESPONSE_CODE_PDP = MappingProxyType({
     '211': 'payment_sent',  # R
     '212': 'PD',  # S (sender)
     '213': 'RE',  # PA-R
+    '214': 'endorsed',  # R
     '220': 'cancelled',  # S
+    '221': 'routing_error',  # PA-R
+    '224': 'direct_payment_requested',  # S
+    '225': 'factored',  # S
+    '226': 'factored_confidential',  # S
+    '227': 'payee_account_changed',  # S
+    '228': 'not_factored',  # S
 })
 
 PROCESS_CONDITION_CODE_TO_RESPONSE_CODE_PPF = MappingProxyType({
@@ -77,6 +85,15 @@ PAYMENT_TYPE_CODES = MappingProxyType({
     'REM': _lt("Allowance granted"),  # Remise accordée
     'MPA': _lt("Amount paid"),  # Montant payé
     'MEN': _lt("Amount collected (including tax)"),  # Montant encaissé (TTC)
+})
+
+# Some statuses are not transmitted to the Public Entity by Chorus Pro. See:
+# "Dossier de spécifications externes de la facturation électronique - Document Chorus Pro"
+# 4.2.2 Réception des statuts de factures
+# 4.2.2.1 Circuit B2G
+CPRO_OMITTED_STATUSES = frozenset({
+    'PD',  # 212
+    'cancelled',  # 220
 })
 
 DEMO_ENDPOINTS = {  # pdp reports specific endpoints not already mocked by l10n_fr_pdp demo utils
@@ -187,6 +204,13 @@ class AccountEdiProxyClientUser(models.Model):
             'refresh_token': response['refresh_token'],
         })
 
+    def _get_peppol_supported_document_types(self):
+        self.ensure_one()
+        supported_types = super()._get_peppol_supported_document_types()
+        if self.proxy_type == 'pdp':
+            supported_types.update(self.company_id._pdp_supported_document_types())
+        return supported_types
+
     @handle_demo
     def _pdp_register_receiver(self):
         self.ensure_one()
@@ -201,7 +225,7 @@ class AccountEdiProxyClientUser(models.Model):
 
         params = {
             'company_details': self._get_company_details(),
-            'supported_identifiers': list(self.company_id._peppol_supported_document_types())
+            'supported_identifiers': list(self._get_peppol_supported_document_types())
         }
         self._call_peppol_proxy(
             endpoint=self._get_peppol_proxy_endpoint('1/register_receiver'),
@@ -308,7 +332,6 @@ class AccountEdiProxyClientUser(models.Model):
                     peppol_response.peppol_state = 'error'
                     self._pdp_log_einvoicing_chatter(
                         peppol_response.move_id,
-                        pa_status='error',
                         errors=[self._pdp_proxy_error_message(content['error'])],
                         error_source=self.env._("PA Lifecycle"),
                     )
@@ -414,6 +437,12 @@ class AccountEdiProxyClientUser(models.Model):
         sent_moves = responses.move_id
         unsent_moves = reference_moves - sent_moves
 
+        cpro_omitted_addendum = Markup('<br/>') + self.env._("Note: This status is not transmitted to the public entity by Chorus Pro.")
+        if status in CPRO_OMITTED_STATUSES:
+            cpro_omitted_moves = reference_moves.filtered(lambda move: self.env['account.edi.xml.ubl_21_fr']._pdp_is_b2g(move.partner_id))
+        else:
+            cpro_omitted_moves = self.env['account.move']
+
         sent_message = self.env._(
             "A French e-invoicing response with Response Code '%(status)s' was sent to the Approved Platform.",
             status=status_string,
@@ -423,7 +452,7 @@ class AccountEdiProxyClientUser(models.Model):
             status=status_string,
         )
         message_bodies = {
-            **{move.id: sent_message for move in sent_moves},
+            **{move.id: sent_message + (cpro_omitted_addendum if move in cpro_omitted_moves else "") for move in sent_moves},
             **{move.id: unsent_message + (Markup('<br/>') + error if (error := response_info.get(move, {}).get('error', {}).get('message')) else "") for move in unsent_moves},
         }
         reference_moves._message_log_batch(bodies=message_bodies)
@@ -643,7 +672,6 @@ class AccountEdiProxyClientUser(models.Model):
                 )
             self._pdp_log_einvoicing_chatter(
                 origin_move,
-                pa_status='error' if flow_number == '2' else None,
                 ppf_status='error' if flow_number in ('1', '6') else None,
                 errors=[main_message] + status_details,
                 error_source=self.env._("PA Lifecycle") if flow_number == '2' else self.env._("PPF Lifecycle"),
@@ -667,7 +695,6 @@ class AccountEdiProxyClientUser(models.Model):
                 origin_move,
                 details=status_details if response_code != 'RE' else None,
                 errors=status_details if response_code == 'RE' else None,
-                pa_status='error' if response_code == 'RE' and flow_number == '2' else None,
                 ppf_status='error' if response_code == 'RE' and flow_number in ('1', '6') else None,
                 error_source=(
                     self.env._("PA Lifecycle") if flow_number == '2' else self.env._("PPF Lifecycle")
@@ -771,7 +798,10 @@ class AccountEdiProxyClientUser(models.Model):
 
     @api.model
     def _pdp_proxy_error_message(self, error):
-        return error.get('data', {}).get('message') or error.get('message') or error.get('subject') or self.env._("Unknown error")
+        message = error.get('data', {}).get('message') or error.get('message') or error.get('subject') or self.env._("Unknown error")
+        if code := error.get('code'):
+            return self.env._("Error code %(code)s : %(message)s", code=code, message=message)
+        return message
 
     @api.model
     def _pdp_selection_label(self, record, field_name, value):
@@ -787,7 +817,8 @@ class AccountEdiProxyClientUser(models.Model):
     def _pdp_log_einvoicing_chatter(
         self, move, pa_status=None, ppf_status=None, details=None, errors=None, error_source=None,
     ):
-        if pa_status is None and ppf_status is None:
+        # An error does not change the statuses: only log the ones given explicitly.
+        if pa_status is None and ppf_status is None and errors is None:
             pa_status = move.peppol_move_state
             ppf_status = move.pdp_ppf_move_state
 
@@ -857,7 +888,7 @@ class AccountEdiProxyClientUser(models.Model):
             items.append(
                 Markup('<li><strong>')
                 + (
-                    self.env._("Errors from %(error_source)s:", error_source=error_source)
+                    self.env._("%(error_source)s:", error_source=error_source)
                     if error_source else self.env._("Errors:")
                 )
                 + Markup('</strong><ul>')

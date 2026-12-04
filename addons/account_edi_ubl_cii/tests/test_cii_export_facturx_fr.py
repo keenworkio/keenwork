@@ -2,6 +2,7 @@ from odoo.addons.account_edi_ubl_cii.tests.common import TestCiiFacturXCommon, T
 from odoo.tests import tagged
 
 from freezegun import freeze_time
+from lxml import etree
 
 
 @tagged('post_install_l10n', 'post_install', '-at_install')
@@ -145,11 +146,19 @@ class CiiExportFacturXFR(TestCiiFacturXCommon, TestUblCiiFRCommon):
             lst_price=100.0,
             default_code='P123',
             barcode='1234567890123',
-            description='A simple product description',
+            description='Internal note that must not be exported',
+            description_sale='Sales description',
             taxes_id=self.tax_20,
         )
-        invoice = self._create_invoice_one_line(
-            product_id=product,
+        invoice = self._create_invoice(
+            invoice_line_ids=[
+                # Default label computed from the product: split into Name / Description.
+                self._prepare_invoice_line(product_id=product),
+                # Label equal to the product's display_name only: Name only.
+                self._prepare_invoice_line(product_id=product, name=product.display_name),
+                # Label only.
+                self._prepare_invoice_line(name="Custom label\nwith details", price_unit=50.0, tax_ids=self.tax_20),
+            ],
             partner_id=self.partner_fr,
             partner_bank_id=self.recipient_bank,
             post=True,
@@ -176,6 +185,7 @@ class CiiExportFacturXFR(TestCiiFacturXCommon, TestUblCiiFRCommon):
         self._assert_invoice_ubl_file(invoice, 'test_invoice_negative_price_unit')
 
     def test_invoice_partner_info(self):
+        self.ensure_installed("l10n_fr")
         self.partner_fr.write({
             'company_registry': '123456789',
             'phone': '+33 499 12 34 56',
@@ -196,7 +206,64 @@ class CiiExportFacturXFR(TestCiiFacturXCommon, TestUblCiiFRCommon):
         self._generate_invoice_ubl_file(invoice)
         self._assert_invoice_ubl_file(invoice, 'test_invoice_partner_info')
 
+    def test_invoice_buyer_contact_person(self):
+        """ When the customer is a contact of a company, the Buyer name (BT-44) is the company name and the
+        contact name is only used as the Buyer contact point (BT-56).
+        """
+        contact = self.env['res.partner'].create({
+            'name': 'FR Partner Contact',
+            'parent_id': self.partner_fr.id,
+            'phone': '+33 499 12 34 56',
+            'email': 'contact@partner_fr.com',
+        })
+
+        invoice = self._create_invoice_one_line(
+            product_id=self.product,
+            tax_ids=self.tax_20,
+            partner_id=contact,
+            partner_bank_id=self.recipient_bank,
+            post=True,
+        )
+
+        # set_param(key, False) would unlink the parameter and fall back to its True default, hence str().
+        for use_new_dict_to_xml_helpers in (False, True):
+            self.env['ir.config_parameter'].sudo().set_param(
+                'account_edi_ubl_cii.use_new_dict_to_xml_helpers', str(use_new_dict_to_xml_helpers))
+            with self.subTest(use_new_dict_to_xml_helpers=use_new_dict_to_xml_helpers):
+                xml_tree = etree.fromstring(self.env['account.edi.xml.cii']._export_invoice(invoice)[0])
+                buyer = xml_tree.find('.//{*}BuyerTradeParty')
+                self.assertEqual(buyer.findtext('{*}Name'), self.partner_fr.name)
+                self.assertEqual(buyer.findtext('{*}DefinedTradeContact/{*}PersonName'), contact.name)
+
+    def test_invoice_buyer_unnamed_address(self):
+        """ When the customer is an unnamed address of a company, the commercial partner's name is used. """
+        invoice_address = self.env['res.partner'].create({
+            'type': 'invoice',
+            'parent_id': self.partner_fr.id,
+        })
+
+        invoice = self._create_invoice_one_line(
+            product_id=self.product,
+            tax_ids=self.tax_20,
+            partner_id=invoice_address,
+            partner_bank_id=self.recipient_bank,
+            post=True,
+        )
+
+        # set_param(key, False) would unlink the parameter and fall back to its True default, hence str().
+        for use_new_dict_to_xml_helpers in (False, True):
+            self.env['ir.config_parameter'].sudo().set_param(
+                'account_edi_ubl_cii.use_new_dict_to_xml_helpers', str(use_new_dict_to_xml_helpers))
+            with self.subTest(use_new_dict_to_xml_helpers=use_new_dict_to_xml_helpers):
+                xml_tree = etree.fromstring(self.env['account.edi.xml.cii']._export_invoice(invoice)[0])
+                buyer = xml_tree.find('.//{*}BuyerTradeParty')
+                self.assertEqual(buyer.findtext('{*}Name'), self.partner_fr.name)
+                if use_new_dict_to_xml_helpers:
+                    # The legacy template has never had this fallback: it outputs no PersonName.
+                    self.assertEqual(buyer.findtext('{*}DefinedTradeContact/{*}PersonName'), self.partner_fr.name)
+
     def test_invoice_partner_siret(self):
+        self.ensure_installed("l10n_fr")
         self.partner_fr.write({
             'company_registry': '93062183400322',
         })
@@ -214,6 +281,30 @@ class CiiExportFacturXFR(TestCiiFacturXCommon, TestUblCiiFRCommon):
 
         self._generate_invoice_ubl_file(invoice)
         self._assert_invoice_ubl_file(invoice, 'test_invoice_partner_siret')
+
+    def test_invoice_partner_siret_chorus_pro(self):
+        self.ensure_installed("l10n_fr")
+        self.partner_fr.write({
+            'company_registry': '12345678900012',
+        })
+        self.partner_fr.write({
+            'peppol_eas': '0009',
+            'peppol_endpoint': '11000201100044',
+        })
+        self.company.write({
+            'company_registry': '98765432100012',
+        })
+
+        invoice = self._create_invoice_one_line(
+            product_id=self.product,
+            tax_ids=self.tax_20,
+            partner_id=self.partner_fr,
+            partner_bank_id=self.recipient_bank,
+            post=True,
+        )
+
+        self._generate_invoice_ubl_file(invoice)
+        self._assert_invoice_ubl_file(invoice, 'test_invoice_partner_siret_chorus_pro')
 
     def test_invoice_tax_included(self):
         tax_20_incl = self.percent_tax(20, price_include_override='tax_included')
@@ -430,6 +521,7 @@ class CiiExportFacturXFR(TestCiiFacturXCommon, TestUblCiiFRCommon):
         self._assert_invoice_ubl_file(invoice, 'test_invoice_cash_rounding_biggest_tax')
 
     def test_invoice_deferred_dates(self):
+        self.ensure_installed('account_accountant')
         invoice = self._create_invoice(
             partner_id=self.partner_fr,
             partner_bank_id=self.recipient_bank,
@@ -460,6 +552,7 @@ class CiiExportFacturXFR(TestCiiFacturXCommon, TestUblCiiFRCommon):
         ActualDeliverySupplyChainEvent, so the delivery date is not exported and the XML is the same as in
         test_invoice_deferred_dates.
         """
+        self.ensure_installed('account_accountant')
         invoice = self._create_invoice(
             partner_id=self.partner_fr,
             partner_bank_id=self.recipient_bank,
@@ -490,6 +583,7 @@ class CiiExportFacturXFR(TestCiiFacturXCommon, TestUblCiiFRCommon):
         """ Only the first line has a start and an end date: the header has no BillingSpecifiedPeriod, and
         ActualDeliverySupplyChainEvent holds the invoice date (20260101). The first line keeps its own period.
         """
+        self.ensure_installed('account_accountant')
         invoice = self._create_invoice(
             partner_id=self.partner_fr,
             partner_bank_id=self.recipient_bank,
@@ -513,6 +607,7 @@ class CiiExportFacturXFR(TestCiiFacturXCommon, TestUblCiiFRCommon):
         """ Only the first line has a start and an end date: the header has no BillingSpecifiedPeriod, and
         ActualDeliverySupplyChainEvent holds the delivery date (20260115). The first line keeps its own period.
         """
+        self.ensure_installed('account_accountant')
         invoice = self._create_invoice(
             partner_id=self.partner_fr,
             partner_bank_id=self.recipient_bank,

@@ -3,7 +3,7 @@ from unittest import mock
 from urllib.parse import parse_qs
 
 from odoo import api
-from odoo.exceptions import UserError
+from odoo.exceptions import UserError, ValidationError
 from odoo.tests import tagged
 
 from odoo.addons.l10n_fr_pdp.models.account_edi_xml_ubl_21_fr import CPRO_INVOICE_IDENTIFIER
@@ -23,61 +23,25 @@ class TestL10nFrPdpPartner(TestL10nFrPdpCommon):
             'country_id': self.env.ref('base.fr').id,
             'phone': '+33 1 23 45 67 89',
             'vat': 'FR23334175221',
-            'company_registry': '96851575905877',
+            'company_registry': '33417522117412',
             'invoice_edi_format': 'ubl_21_fr',
         })
         self.assertRecordValues(partner, [{
-            'peppol_endpoint': '968515759',
+            'peppol_endpoint': '334175221',
             'peppol_eas': '0225',
         }])
 
         partner = self.env["res.partner"].create({
             'name': 'SUPER FRENCH PARTNER 2',
-            'street': 'Rue Fabricy, 16',
-            'zip': '59000',
-            'city': 'Lille',
             'country_id': self.env.ref('base.fr').id,
-            'phone': '+33 1 23 45 67 89',
             'vat': 'FR23334175221',
-            'company_registry': '96851575905877',
             'invoice_edi_format': 'ubl_21_fr',
         })
         self.assertRecordValues(partner, [{
-            'peppol_endpoint': '968515759',
+            'peppol_endpoint': '334175221',
             'peppol_eas': '0225',
         }])
-
-        partner = self.env["res.partner"].create({
-            'name': 'SUPER FRENCH PARTNER 2',
-            'street': 'Rue Fabricy, 16',
-            'zip': '59000',
-            'city': 'Lille',
-            'country_id': self.env.ref('base.fr').id,
-            'phone': '+33 1 23 45 67 89',
-            'vat': 'FR23334175221',
-            'company_registry': '968515759',
-            'invoice_edi_format': 'ubl_21_fr',
-        })
-        self.assertRecordValues(partner, [{
-            'peppol_endpoint': '968515759',
-            'peppol_eas': '0225',
-        }])
-
-        partner = self.env["res.partner"].create({
-            'name': 'SUPER FRENCH PARTNER 2',
-            'street': 'Rue Fabricy, 16',
-            'zip': '59000',
-            'city': 'Lille',
-            'country_id': self.env.ref('base.fr').id,
-            'phone': '+33 1 23 45 67 89',
-            'vat': 'FR23334175221',
-            'company_registry': '968515759',
-            'invoice_edi_format': 'ubl_21_fr',
-        })
-        self.assertRecordValues(partner, [{
-            'peppol_endpoint': '968515759',
-            'peppol_eas': '0225',
-        }])
+        self.assertEqual(partner._l10n_fr_pdp_get_base_identifier(), ('siren', '334175221'))
 
     def test_pdp_edi_formats(self):
         partner = self.partner_a
@@ -88,6 +52,28 @@ class TestL10nFrPdpPartner(TestL10nFrPdpCommon):
 
         partner.invoice_sending_method = 'email'
         partner.invoice_edi_format = 'ubl_bis3'
+
+    def test_create_partner_with_pdp_einvoicing_info(self):
+        """Check that a new contact without a country can be saved with French e-invoicing information filled in."""
+        partner = self.env['res.partner'].create({
+            'name': 'New French e-invoicing partner',
+            'invoice_sending_method': 'peppol',
+            'invoice_edi_format': 'ubl_21_fr',
+            'peppol_eas': '0225',
+        })
+        self.assertRecordValues(partner, [{
+            'invoice_sending_method': 'peppol',
+            'invoice_edi_format': 'ubl_21_fr',
+            'peppol_eas': '0225',
+        }])
+
+        with self.assertRaisesRegex(ValidationError, r'only France E-Invoicing \(UBL 2.1\) is supported'):
+            self.env['res.partner'].create({
+                'name': 'New French e-invoicing partner',
+                'invoice_sending_method': 'peppol',
+                'invoice_edi_format': 'ubl_bis3',
+                'peppol_eas': '0225',
+            })
 
     def test_einvoicing_terminology_by_company(self):
         self.assertEqual(self.env.company._get_einvoicing_network_name(), "the Approved Platform")
@@ -243,7 +229,7 @@ class TestL10nFrPdpPartner(TestL10nFrPdpCommon):
         partner = self.partner_a
         self.assertEqual(
             partner._get_pdp_receiver_identification_info(),
-            ('pdp', "0225:968515759_96851575905823")
+            ('pdp', "0225:334175221_33417522105821")
         )
         partner.button_account_peppol_check_partner_endpoint()
         self.assertRecordValues(partner, [{
@@ -257,10 +243,10 @@ class TestL10nFrPdpPartner(TestL10nFrPdpCommon):
             origin = self.env['account_edi_proxy_client.user']._get_proxy_urls()['pdp']['test']
             if r.url.startswith(f"{origin}/api/pdp/1/annuaire_lookup?pdp_identifier="):
                 pdp_identifier = parse_qs(r.path_url.rsplit('?')[1])['pdp_identifier'][0]
-                return self._get_annuaire_lookup_response(pdp_identifier, "968515759_96851575905823")
-            elif r.url.startswith(f"{origin}/api/pdp/1/lookup?peppol_identifier=0225%3A968515759_96851575905823"):
+                return self._get_annuaire_lookup_response(pdp_identifier, "334175221_33417522105821")
+            elif r.url.startswith(f"{origin}/api/pdp/1/lookup?peppol_identifier=0225%3A334175221_33417522105821"):
                 peppol_identifier = parse_qs(r.path_url.rsplit('?')[1])['peppol_identifier'][0]
-                return self._get_peppol_lookup_response(peppol_identifier, "0225:968515759_96851575905823")
+                return self._get_peppol_lookup_response(peppol_identifier, "0225:334175221_33417522105821")
 
         partner.invoice_sending_method = False
         with (
@@ -279,7 +265,7 @@ class TestL10nFrPdpPartner(TestL10nFrPdpCommon):
         partner = self.partner_a
         self.assertEqual(
             partner._get_pdp_receiver_identification_info(),
-            ('pdp', "0225:968515759_96851575905823")
+            ('pdp', "0225:334175221_33417522105821")
         )
         partner.button_account_peppol_check_partner_endpoint()
         self.assertRecordValues(partner, [{
@@ -293,10 +279,10 @@ class TestL10nFrPdpPartner(TestL10nFrPdpCommon):
             origin = self.env['account_edi_proxy_client.user']._get_proxy_urls()['pdp']['test']
             if r.url.startswith(f"{origin}/api/pdp/1/annuaire_lookup?pdp_identifier="):
                 pdp_identifier = parse_qs(r.path_url.rsplit('?')[1])['pdp_identifier'][0]
-                return self._get_annuaire_lookup_response(pdp_identifier, "968515759_96851575905823", b2g=True)
-            elif r.url.startswith(f"{origin}/api/pdp/1/lookup?peppol_identifier=0225%3A968515759_96851575905823"):
+                return self._get_annuaire_lookup_response(pdp_identifier, "334175221_33417522105821", b2g=True)
+            elif r.url.startswith(f"{origin}/api/pdp/1/lookup?peppol_identifier=0225%3A334175221_33417522105821"):
                 peppol_identifier = parse_qs(r.path_url.rsplit('?')[1])['peppol_identifier'][0]
-                return self._get_peppol_lookup_response(peppol_identifier, "0225:968515759_96851575905823")
+                return self._get_peppol_lookup_response(peppol_identifier, "0225:334175221_33417522105821")
 
         partner.invoice_sending_method = False
         with (
@@ -366,6 +352,82 @@ class TestL10nFrPdpPartner(TestL10nFrPdpCommon):
             self.assertNotIn('l10n_fr_pdp_ambiguous_annuaire', wizard.alerts or {})
             self.assertTrue(peppol_box.get('checked'))
 
+    def test_validate_partner_fr_without_contact_rights_test_mode(self):
+        """ Verifying a partner's peppol status (e.g. when sending an invoice) only updates an
+        internal cache field and must not be blocked by a lack of write access on res.partner. """
+        user = self.simple_accountman
+        self.assertFalse(user.has_group('base.group_partner_manager'))
+        partner = self.partner_a.with_user(user)
+        self.assertEqual(self.env.company._get_peppol_edi_mode(), 'test')
+
+        def _request_handler(s: requests.Session, r: requests.PreparedRequest, /, **kwargs):
+            origin = self.env['account_edi_proxy_client.user']._get_proxy_urls()['pdp']['test']
+            if r.url.startswith(f"{origin}/api/pdp/1/annuaire_lookup?pdp_identifier="):
+                pdp_identifier = parse_qs(r.path_url.rsplit('?')[1])['pdp_identifier'][0]
+                return self._get_annuaire_lookup_response(pdp_identifier, "334175221_33417522105821")
+            elif r.url.startswith(f"{origin}/api/pdp/1/lookup?peppol_identifier="):
+                peppol_identifier = parse_qs(r.path_url.rsplit('?')[1])['peppol_identifier'][0]
+                return self._get_peppol_lookup_response(peppol_identifier, "0225:334175221_33417522105821")
+            return requests.Response()
+
+        with (
+                mock.patch.object(self.env.registry['res.company'], 'search', lambda *args, **kwargs: self.env.company),
+                mock.patch.object(requests.sessions.Session, 'send', _request_handler),
+        ):
+            partner.button_account_peppol_check_partner_endpoint()
+
+        self.assertRecordValues(partner, [{
+            'peppol_verification_state': 'valid',
+            'pdp_verification_display_state': 'pdp_valid',
+        }])
+
+    def test_validate_partner_fr_without_contact_rights_demo_mode(self):
+        """ Same as above, but going through the l10n_fr_pdp demo mock
+        (`_mock_button_verify_partner_endpoint`) instead of the real implementation. """
+        self.proxy_user.edi_mode = 'demo'
+        self.assertEqual(self.env.company._get_peppol_edi_mode(), 'demo')
+
+        user = self.simple_accountman
+        self.assertFalse(user.has_group('base.group_partner_manager'))
+        partner = self.partner_a.with_user(user)
+
+        partner.button_account_peppol_check_partner_endpoint()
+
+        self.assertRecordValues(partner, [{
+            'peppol_verification_state': 'valid',
+            'pdp_verification_display_state': 'pdp_valid',
+        }])
+
+    def test_validate_partner_fr_b2g_without_contact_rights_test_mode(self):
+        """ The B2G (Chorus Pro) placeholder on `peppol_supported_documents` is another automatic
+        side effect of verifying a partner and must not require write access on res.partner either. """
+        user = self.simple_accountman
+        self.assertFalse(user.has_group('base.group_partner_manager'))
+        partner = self.partner_a.with_user(user)
+
+        def _request_handler(s: requests.Session, r: requests.PreparedRequest, /, **kwargs):
+            origin = self.env['account_edi_proxy_client.user']._get_proxy_urls()['pdp']['test']
+            if r.url.startswith(f"{origin}/api/pdp/1/annuaire_lookup?pdp_identifier="):
+                pdp_identifier = parse_qs(r.path_url.rsplit('?')[1])['pdp_identifier'][0]
+                return self._get_annuaire_lookup_response(pdp_identifier, "334175221_33417522105821", b2g=True)
+            elif r.url.startswith(f"{origin}/api/pdp/1/lookup?peppol_identifier="):
+                peppol_identifier = parse_qs(r.path_url.rsplit('?')[1])['peppol_identifier'][0]
+                return self._get_peppol_lookup_response(peppol_identifier, "0225:334175221_33417522105821")
+            return requests.Response()
+
+        with (
+                mock.patch.object(self.env.registry['res.company'], 'search', lambda *args, **kwargs: self.env.company),
+                mock.patch.object(requests.sessions.Session, 'send', _request_handler),
+        ):
+            partner.button_account_peppol_check_partner_endpoint()
+
+        self.assertRecordValues(partner, [{
+            'peppol_verification_state': 'valid',
+            'pdp_verification_display_state': 'pdp_valid',
+            'peppol_supported_documents': [CPRO_INVOICE_IDENTIFIER],
+        }])
+        self.assertTrue(self.env['account.edi.xml.ubl_21_fr']._pdp_is_b2g(partner))
+
     def test_account_move_send_annuaire_multiple_matches(self):
         self.env.company.write({
             'account_peppol_proxy_state': 'receiver',
@@ -390,14 +452,14 @@ class TestL10nFrPdpPartner(TestL10nFrPdpCommon):
             if r.url.startswith(f"{origin}/api/pdp/1/pdp_annuaire_lookup"):
                 response = requests.Response()
                 response.status_code = 200
-                response._content = b'{"annuaire_lines": [{"identifier": "968515759_96851575900034"}, {"identifier": "968515759"}, {"identifier": "968515759_96851575905823"}]}'
+                response._content = b'{"annuaire_lines": [{"identifier": "968515759_96851575900034"}, {"identifier": "968515759"}, {"identifier": "334175221_33417522105821"}]}'
                 return response
             elif r.url.startswith(f"{origin}/api/pdp/1/annuaire_lookup?pdp_identifier="):
                 pdp_identifier = parse_qs(r.path_url.rsplit('?')[1])['pdp_identifier'][0]
-                return self._get_annuaire_lookup_response(pdp_identifier, "968515759_96851575905823")
+                return self._get_annuaire_lookup_response(pdp_identifier, "334175221_33417522105821")
             elif r.url.startswith(f"{origin}/api/pdp/1/lookup?peppol_identifier="):
                 peppol_identifier = parse_qs(r.path_url.rsplit('?')[1])['peppol_identifier'][0]
-                return self._get_peppol_lookup_response(peppol_identifier, "0225:968515759_96851575905823")
+                return self._get_peppol_lookup_response(peppol_identifier, "0225:334175221_33417522105821")
             return requests.Response()
 
         with (
@@ -411,7 +473,57 @@ class TestL10nFrPdpPartner(TestL10nFrPdpCommon):
 
             self.assertRecordValues(self.partner_a, [{
                 'peppol_eas': '0225',
-                'peppol_endpoint': '968515759_96851575905823',
+                'peppol_endpoint': '334175221_33417522105821',
                 'peppol_verification_state': 'valid',
                 'pdp_verification_display_state': 'pdp_valid',
             }])
+
+    def test_account_move_send_annuaire_reverify_endpoint(self):
+        self.env.company.write({
+            'account_peppol_proxy_state': 'receiver',
+        })
+
+        self.partner_a.write({
+            'peppol_eas': '0002',
+            'peppol_endpoint': '968515759',
+            'peppol_verification_state': 'not_valid',
+        })
+
+        invoice = self._create_french_invoice()
+        invoice.action_post()
+
+        def _request_handler(s: requests.Session, r: requests.PreparedRequest, /, **kwargs):
+            self.assertEqual(r.method, "GET")
+            origin = self.env['account_edi_proxy_client.user']._get_proxy_urls()['pdp']['test']
+
+            if r.url.startswith(f"{origin}/api/pdp/1/pdp_annuaire_lookup"):
+                response = requests.Response()
+                response.status_code = 200
+                response._content = b'{"annuaire_lines": [{"identifier": "968515759"}]}'
+                return response
+            elif r.url.startswith(f"{origin}/api/pdp/1/annuaire_lookup?pdp_identifier="):
+                pdp_identifier = parse_qs(r.path_url.rsplit('?')[1])['pdp_identifier'][0]
+                return self._get_annuaire_lookup_response(pdp_identifier, "968515759")
+            elif r.url.startswith(f"{origin}/api/pdp/1/lookup?peppol_identifier="):
+                peppol_identifier = parse_qs(r.path_url.rsplit('?')[1])['peppol_identifier'][0]
+                return self._get_peppol_lookup_response(peppol_identifier, "0225:968515759")
+            return requests.Response()
+
+        with (
+            mock.patch.object(self.env.registry['res.company'], 'search', lambda *args, **kwargs: self.env.company),
+            mock.patch.object(requests.sessions.Session, 'send', _request_handler),
+        ):
+            wizard = self.env['account.move.send.wizard'].with_context(
+                active_model='account.move',
+                active_ids=invoice.ids
+            ).create({})
+
+            peppol_box = wizard.sending_method_checkboxes.get('peppol', {})
+
+            self.assertRecordValues(self.partner_a, [{
+                'peppol_eas': '0225',
+                'peppol_endpoint': '968515759',
+                'peppol_verification_state': 'valid',
+                'pdp_verification_display_state': 'pdp_valid',
+            }])
+            self.assertTrue(peppol_box.get('checked'))

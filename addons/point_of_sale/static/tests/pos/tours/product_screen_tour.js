@@ -26,6 +26,11 @@ registry.category("web_tour.tours").add("ProductScreenTour", {
 
             Chrome.startPoS(),
             Dialog.confirm("Open Register"),
+            // Wait for the opening control modal to close to avoid warning if refreshing at wrong time
+            {
+                content: "Wait for the opening control modal to close",
+                trigger: "body:not(:has(.modal))",
+            },
             OfflineUtil.setOfflineMode(),
             // ensure that even after refreshing the page while being offline all data is correctly reloaded
             refresh(),
@@ -724,11 +729,11 @@ registry.category("web_tour.tours").add("CustomerPopupTour", {
             ProductScreen.clickPartnerButton(),
             negateStep(PartnerList.checkCustomerShown("Z partner to search")),
             PartnerList.searchCustomerValue("Z partner to search", true),
-            ProductScreen.clickCustomer("Z partner to search"),
+            ProductScreen.clickCustomer("Z partner to search", { searchMore: false }),
             ProductScreen.clickPartnerButton(),
             negateStep(PartnerList.checkCustomerShown("Z partner to scroll")),
             PartnerList.scrollBottom(),
-            ProductScreen.clickCustomer("Z partner to scroll"),
+            ProductScreen.clickCustomer("Z partner to scroll", { searchMore: false }),
         ].flat(),
 });
 

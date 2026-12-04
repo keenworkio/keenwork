@@ -5,6 +5,7 @@ import base64
 import logging
 import re
 
+from datetime import timedelta
 from lxml import etree
 
 from odoo import fields, models, api, _
@@ -166,8 +167,30 @@ class AccountMove(models.Model):
     # === Inverses === #
 
     def _inverse_delivery_date(self):
+        """ Update the invoice_currency_rate when the delivery date changes.
+
+        For Hungarian invoices, the exchange rate usually corresponds to the delivery date.
+        If the current exchange rate matches the rate we'd expect based on the invoice date
+        (i.e. it was likely not manually overridden), update it using the new delivery date.
+        """
         super()._inverse_delivery_date()
-        self._conditional_add_to_compute('invoice_currency_rate', lambda m: m.country_code == 'HU')
+
+        for move in self:
+            if (
+                move.country_code == 'HU'
+                and move.is_invoice(include_receipts=True)
+                and move.delivery_date
+                and move.expected_currency_rate != move.invoice_currency_rate
+            ):
+                date = move.invoice_date or fields.Date.context_today(self)
+                expected_rates = {
+                    move._get_expected_currency_rate_at(date),
+                    # In case of currency rate sync after invoice was created
+                    move._get_expected_currency_rate_at(date - timedelta(days=1)),
+                }
+
+                if move.invoice_currency_rate in expected_rates:
+                    move.invoice_currency_rate = move.expected_currency_rate
 
     # === Overrides === #
 
@@ -284,7 +307,15 @@ class AccountMove(models.Model):
         """ Get the invoice currency / HUF rate. """
         self.ensure_one()
 
-        return 1 / self.invoice_currency_rate
+        if self.company_currency_id == self.env.ref('base.HUF'):
+            return 1 / self.invoice_currency_rate
+        else:
+            return self.env['res.currency']._get_conversion_rate(
+                from_currency=self.currency_id,
+                to_currency=self.env.ref('base.HUF'),
+                company=self.company_id,
+                date=self._get_invoice_currency_rate_date(),
+            )
 
     def _l10n_hu_edi_set_chain_index(self):
         """ Set the l10n_hu_invoice_chain_index field. """
@@ -1049,9 +1080,14 @@ class AccountMove(models.Model):
                     invert_dict(tax_group, fields_to_reverse)
 
         currency_huf = self.env.ref('base.HUF')
-        tax_totals['total_vat_amount_in_huf'] = sum(
-            line.balance for line in self.line_ids.filtered(lambda l: l.tax_line_id.l10n_hu_tax_type)
-        ) * (1 if self.is_purchase_document() else -1)
+        vat_lines = self.line_ids.filtered(lambda l: l.tax_line_id.l10n_hu_tax_type)
+        if self.company_id.currency_id == currency_huf:
+            total_vat_huf = sum(vat_lines.mapped('balance'))
+        else:
+            huf_rate = self._l10n_hu_get_currency_rate()
+            total_vat_huf = sum(currency_huf.round(huf_rate * line.amount_currency) for line in vat_lines)
+
+        tax_totals['total_vat_amount_in_huf'] = currency_huf.round(total_vat_huf) * (1 if self.is_purchase_document() else -1)
         tax_totals['formatted_total_vat_amount_in_huf'] = formatLang(
             self.env, tax_totals['total_vat_amount_in_huf'], currency_obj=currency_huf
         )

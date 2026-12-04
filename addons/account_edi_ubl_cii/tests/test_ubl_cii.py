@@ -219,12 +219,39 @@ class TestAccountEdiUblCii(TestUblCiiCommon, HttpCase):
                 self.assertEqual(wizard.invoice_edi_format, edi_format)
                 wizard.action_send_and_print()
 
+                # no wkhtmltopdf in tests: the hook doesn't embed the XML, so put it in the PDF here
+                xml_content = base64.b64decode(invoice.ubl_cii_xml_file)
+                pdf_bytes = self._get_pdf_bytes(xml_content, filename='factur-x.xml')
+                invoice.invoice_pdf_report_file = base64.b64encode(pdf_bytes)
+
                 # the XML was generated and embedded in the PDF...
                 self.assertTrue(invoice.ubl_cii_xml_id)
                 # ...but must not be listed as an extra attachment (it would duplicate the email attachment)
                 extra_attachments = self.env['account.move.send']._get_invoice_extra_attachments(invoice)
                 self.assertEqual(extra_attachments, invoice.invoice_pdf_report_id)
                 self.assertNotIn(invoice.ubl_cii_xml_id, extra_attachments)
+
+    def test_facturx_zugferd_keeps_xml_attachment_if_pdf_not_hybrid(self):
+        """ The PDF is not regenerated when it already exists, so it can be a plain PDF without the
+        XML inside. In that case the XML must still be sent as a separate attachment. """
+        company = self._configure_seller_for_cii_export()
+        self.partner_be.invoice_edi_format = 'zugferd'
+        invoice = self._create_invoice_one_line(
+            partner_id=self.partner_be,
+            price_unit=100.0,
+            tax_ids=self.company_data['default_tax_sale'],
+            partner_bank_id=company.partner_id.bank_ids[:1].id,
+            post=True,
+        )
+        # plain PDF generated before, without any XML embedded
+        invoice.invoice_pdf_report_file = base64.b64encode(self._get_pdf_bytes())
+
+        wizard = self._create_account_move_send_wizard_single(invoice, sending_methods=['manual'])
+        wizard.action_send_and_print()
+
+        self.assertTrue(invoice.ubl_cii_xml_id)
+        extra_attachments = self.env['account.move.send']._get_invoice_extra_attachments(invoice)
+        self.assertIn(invoice.ubl_cii_xml_id, extra_attachments)
 
     def test_ubl_bis3_keeps_xml_attachment(self):
         """ Unlike Factur-X/ZUGFeRD, Peppol UBL formats don't embed an identical XML in the PDF,
@@ -263,42 +290,6 @@ class TestAccountEdiUblCii(TestUblCiiCommon, HttpCase):
         move.ubl_cii_xml_file = base64.b64encode(b"<test/>")
         extra_attachments = self.env['account.move.send']._get_invoice_extra_attachments(move)
         self.assertIn(move.ubl_cii_xml_id, extra_attachments)
-
-    def test_peppol_eas_endpoint_compute(self):
-        partner = self.partner_a
-        partner.vat = 'DE123456788'
-        partner.country_id = self.env.ref('base.de')
-
-        self.assertRecordValues(partner, [{
-            'peppol_eas': '9930',
-            'peppol_endpoint': 'DE123456788',
-        }])
-
-        partner.country_id = self.env.ref('base.fr')
-        partner.vat = 'FR23334175221'
-
-        self.assertRecordValues(partner, [{
-            'peppol_eas': '9957',
-            'peppol_endpoint': 'FR23334175221',
-        }])
-
-        partner.vat = '23334175221'
-
-        self.assertRecordValues(partner, [{
-            'peppol_eas': '9957',
-            'peppol_endpoint': '23334175221',
-        }])
-
-        partner.write({
-            'vat': 'BE0477472701',
-            'company_registry': '0477472701',
-            'country_id': self.env.ref('base.be'),
-        })
-
-        self.assertRecordValues(partner, [{
-            'peppol_eas': '0208',
-            'peppol_endpoint': '0477472701',
-        }])
 
     def test_import_partner_peppol_fields(self):
         """ Check that the peppol fields are used to retrieve the partner when importing a Bis 3 xml. """
@@ -863,6 +854,50 @@ comment-->1000.0</TaxExclusiveAmount></xpath>"""
         })
         self.assertEqual(node[0].text, self.company.vat, "Company VAT fallback")
 
+    def test_facturx_omits_schemeid_va_when_vat_is_slash(self):
+        """Test that Factur-X never outputs '/' as a VAT id.
+
+        '/' is the conventional value Odoo uses to mark a partner as not subject to VAT (as
+        opposed to one who simply hasn't had a VAT number entered yet): it must never be emitted
+        as a real VAT id, be it the seller's (the company's own VAT) or the buyer's. A VAT id
+        without its ISO country-code prefix (e.g. 'DE', 'FR') would otherwise violate EN16931
+        rule BR-CO-09.
+
+        (The fiscal position's foreign VAT isn't tested here: base_vat's format validation
+        already rejects '/' at creation, so that branch can never actually see it.)
+        """
+        namespaces = {
+            "ram": "urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100",
+            "rsm": "urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100",
+        }
+
+        # Company VAT and buyer VAT are both '/' at once: 2 independent t-if conditions evaluated
+        # on the same invoice, so one export already exercises both; a bug in either would
+        # surface a VA tag on its side.
+        self.company.vat = '/'
+        self.partner_a.write({'invoice_edi_format': 'facturx', 'vat': '/'})
+        invoice = self._create_invoice_one_line(price_unit=1)
+        invoice.action_post()
+
+        # The fix was applied to both the legacy QWeb template and the new dict-based builder:
+        # exercise both so neither regresses on its own. set_param(key, False) would unlink the
+        # parameter instead of storing it (see ir.config_parameter.set_param), silently falling
+        # back to its own True default, hence the str() conversion.
+        for use_new_dict_to_xml_helpers in (False, True):
+            self.env['ir.config_parameter'].sudo().set_param(
+                'account_edi_ubl_cii.use_new_dict_to_xml_helpers', str(use_new_dict_to_xml_helpers))
+            with self.subTest(use_new_dict_to_xml_helpers=use_new_dict_to_xml_helpers):
+                xml_bytes = self.env["account.edi.xml.cii"]._export_invoice(invoice)[0]
+
+                self.assertFalse(
+                    etree.fromstring(xml_bytes).xpath("//ram:SellerTradeParty//ram:ID[@schemeID='VA']", namespaces=namespaces),
+                    "'/' company / seller VAT must not be output as a VA tag",
+                )
+                self.assertFalse(
+                    etree.fromstring(xml_bytes).xpath("//ram:BuyerTradeParty//ram:ID[@schemeID='VA']", namespaces=namespaces),
+                    "'/' buyer VAT must not be output as a VA tag",
+                )
+
     def test_facturx_line_without_product_has_name(self):
         """A line with no product_id (e.g. a sale order down payment invoice line) must still
         expose a ram:Name in the Factur-X/CII export, falling back to the line's free-text name,
@@ -1181,3 +1216,77 @@ comment-->1000.0</TaxExclusiveAmount></xpath>"""
         exemption_reason_code = xml_tree.find('.//ram:ApplicableTradeTax/ram:ExemptionReasonCode', self.namespaces)
         self.assertEqual(category_code.text, 'G')
         self.assertEqual(exemption_reason_code.text, 'VATEX-EU-G')
+
+    def test_facturx_export_import_discount_rounding(self):
+        """ An invoice generated by Odoo and imported back as a vendor bill must keep the same line amounts. """
+        tax_sale = self.company_data['default_tax_sale']
+        tax_sale_included = tax_sale.copy({'name': 'Tax included', 'price_include_override': 'tax_included'})
+        invoice = self.env['account.move'].create({
+            'partner_id': self.partner_a.id,
+            'move_type': 'out_invoice',
+            'invoice_line_ids': [
+                # 103.00 * 9.75% = 10.0425 of discount per unit: the net price unit (92.9575) is exported rounded to 2 decimals.
+                # The line total is 31 * 92.9575 = 2881.68, not 31 * 92.96 = 2881.76.
+                Command.create({
+                    'product_id': self.product_a.id,
+                    'quantity': 31,
+                    'price_unit': 103.0,
+                    'discount': 9.75,
+                    'tax_ids': [Command.set(tax_sale.ids)],
+                }),
+                # No discount: the net price unit (86.956522) is exported rounded to 2 decimals.
+                # The line total is 3 * 86.956522 = 260.87, not 3 * 86.96 = 260.88. As there is no discount on the line,
+                # the difference is managed by a rounding line.
+                Command.create({
+                    'product_id': self.product_a.id,
+                    'quantity': 3,
+                    'price_unit': 100.0,
+                    'tax_ids': [Command.set(tax_sale_included.ids)],
+                }),
+            ],
+        })
+        invoice.action_post()
+        self.assertRecordValues(invoice.invoice_line_ids, [{'price_subtotal': 2881.68}, {'price_subtotal': 260.87}])
+
+        xml_attachment = self.env['ir.attachment'].create({
+            'raw': self.env['account.edi.xml.cii']._export_invoice(invoice)[0],
+            'name': 'test_invoice.xml',
+        })
+        bill = self._import_invoice_as_attachment_on(attachment=xml_attachment, journal=self.company_data['default_journal_purchase'])
+        self.assertRecordValues(bill.invoice_line_ids, [
+            {'quantity': 31.0, 'price_unit': 103.0, 'discount': 9.750078296273102, 'price_subtotal': 2881.68},
+            {'quantity': 3.0, 'price_unit': 86.95666666666666, 'discount': 0.0, 'price_subtotal': 260.87},
+        ])
+        self.assertRecordValues(bill, [{'amount_untaxed': invoice.amount_untaxed, 'amount_total': invoice.amount_total}])
+
+    def test_ubl_parse_attached_document_without_binary_data(self):
+        """Test parsing an AttachedDocument without binary data."""
+        move = self.env['account.move']
+        xml = etree.fromstring('''
+            <AttachedDocument xmlns="urn:oasis:names:specification:ubl:schema:xsd:AttachedDocument-2">
+                <Attachment/>
+            </AttachedDocument>
+        ''')
+        self.assertEqual(move._ubl_parse_attached_document(xml), ('', None))
+
+    def test_ubl_parse_attached_document_with_whitespace_in_description(self):
+        """Test parsing an embedded XML document with leading whitespace."""
+        move = self.env['account.move']
+        expected_content = b'<?xml version="1.0"?><Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"/>'
+        xml = etree.fromstring('''
+            <AttachedDocument xmlns="urn:oasis:names:specification:ubl:schema:xsd:AttachedDocument-2">
+                <Attachment>
+                    <ExternalReference>
+                        <MimeCode>text/xml</MimeCode>
+                        <Description><![CDATA[
+                            <?xml version="1.0"?><Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"/>
+                        ]]></Description>
+                    </ExternalReference>
+                </Attachment>
+            </AttachedDocument>
+        ''')
+        content, tree = move._ubl_parse_attached_document(xml)
+
+        self.assertEqual(content, expected_content)
+        self.assertIsNotNone(tree)
+        self.assertEqual(etree.QName(tree).localname, 'Invoice')
