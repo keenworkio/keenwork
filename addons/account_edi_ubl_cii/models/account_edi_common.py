@@ -105,7 +105,7 @@ EAS_MAPPING = {
     'RS': {'9948': 'vat'},
     'SE': {'0007': 'company_registry', '9955': 'vat'},
     'SI': {'9949': 'vat'},
-    'SK': {'0245': 'company_registry', '9950': 'vat'},
+    'SK': {'0245': 'l10n_sk_dic', '9950': 'vat'},
     'SM': {'9951': 'vat'},
     'TR': {'9952': 'vat'},
     'VA': {'9953': 'vat'},
@@ -329,6 +329,21 @@ class AccountEdiCommon(models.AbstractModel):
     def _is_document(self, vals, *document_types):
         return self._get_document_type(vals) in document_types
 
+    def _get_invoice_period_dates(self, base_lines):
+        """ Invoicing period (BG-14) from the line periods (BG-26).
+
+        Only when every line has a start and an end date: from the earliest start to the latest end, so that it
+        contains every line period (PEPPOL-EN16931-R110/R111, ibr-085/086).
+
+        :param base_lines: The base lines exported as invoice lines.
+        :return: (start_date, end_date), or (None, None) if a line has no period.
+        """
+        periods = [(base_line.get('deferred_start_date'), base_line.get('deferred_end_date')) for base_line in base_lines]
+        if not periods or not all(start_date and end_date for start_date, end_date in periods):
+            return None, None
+        start_dates, end_dates = zip(*periods)
+        return min(start_dates), max(end_dates)
+
     def module_installed(self, module_name):
         return self.env['ir.module.module']._get(module_name).state == 'installed'
 
@@ -392,8 +407,66 @@ class AccountEdiCommon(models.AbstractModel):
                 base_line['quantity'] *= -1
                 base_line['price_unit'] *= -1
 
+    def _invoice_line_collapse_base_line_composition_grouping_key(self, vals):
+        """ The lines of a collapsed section merged into one: those sharing their taxes, by default.
+        A format adds the values a single line must not mix.
+
+        :param vals:    The global values collected so far.
+        :return:        The grouping key telling how the base_lines will be merged together.
+        """
+        section = vals['base_line']['_collapsing_section']
+        return {'section': section}
+
+    def _invoice_collapse_base_lines_composition(self, vals):
+        """Collapse the base_lines of sections/subsections flagged with 'collapse_composition'.
+
+        For each section or subsection with `collapse_composition` enabled, all of its
+        base_lines are hidden and replaced by a single base_line being the aggregate of the others
+        lines.
+
+        base_lines belonging to sections without `collapse_composition` are left untouched.
+
+        :param vals:    Some custom data.
+        """
+        base_lines = vals['base_lines']
+
+        for base_line in base_lines:
+            invoice_line = base_line['record']
+            if isinstance(invoice_line, models.Model):
+                section = invoice_line.parent_id
+                collapsing_section = None
+                while section:
+                    if section.collapse_composition:
+                        collapsing_section = section
+                    section = section.parent_id
+                base_line['_collapsing_section'] = collapsing_section
+            else:
+                base_line['_collapsing_section'] = None
+
+        def grouping_function(base_line):
+            invoice_line = base_line['record']
+            sub_vals = {**vals, 'base_line': base_line, 'invoice_line': invoice_line}
+            return self._invoice_line_collapse_base_line_composition_grouping_key(sub_vals)
+
+        def aggregate_function(target_base_line, base_line):
+            target_base_line['name'] = target_base_line['_collapsing_section'].name
+            target_base_line['product_id'] = self.env['product.product']
+
+        def filter_function(base_line):
+            return bool(base_line['_collapsing_section'])
+
+        vals['base_lines'] = self.env['account.tax']._reduce_base_lines_with_grouping_function(
+            base_lines=vals['base_lines'],
+            grouping_function=grouping_function,
+            aggregate_function=aggregate_function,
+            filter_function=filter_function,
+        )
+
     def _get_document_type_code_vals(self, invoice, invoice_data):
         return {'attrs': {}, 'value': None}
+
+    def _get_document_description(self):
+        return None
 
     @api.model
     def _vat_is_equal(self, partner_vat, other_vat, country=False):
@@ -717,7 +790,7 @@ class AccountEdiCommon(models.AbstractModel):
         return attachments
 
     def _import_partner(self, company_id, name, phone, email, vat, *, peppol_eas=False, peppol_endpoint=False, postal_address={}, **kwargs):
-        """ Retrieve the partner, if no matching partner is found, create it (only if he has a vat and a name) """
+        """ Retrieve the partner, if no matching partner is found, create it if name is available """
         logs = []
         domain = False
         if peppol_eas and peppol_endpoint:
@@ -747,7 +820,7 @@ class AccountEdiCommon(models.AbstractModel):
             vat_mismatch = True
             partner = self.env['res.partner']
 
-        if not partner and name and vat:
+        if not partner and name:
             partner_vals = {'name': name, 'email': email, 'phone': phone, 'is_company': True}
             if peppol_eas and peppol_endpoint:
                 partner_vals.update({'peppol_eas': peppol_eas, 'peppol_endpoint': peppol_endpoint})
@@ -1359,7 +1432,11 @@ class AccountEdiCommon(models.AbstractModel):
         ]
 
     def _check_customer_endpoint_match(self, customer, peppol_eas, peppol_endpoint):
-        return customer.commercial_partner_id.peppol_eas == peppol_eas and customer.commercial_partner_id.peppol_endpoint == peppol_endpoint
+        commercial_partner = customer.commercial_partner_id
+        return (
+            commercial_partner.peppol_eas == peppol_eas
+            and (commercial_partner.peppol_endpoint or '').lower() == (peppol_endpoint or '').lower()
+        )
 
     def _check_customer_vat_match(self, customer, vat, collected_values):
         """
@@ -1901,7 +1978,12 @@ class AccountEdiCommon(models.AbstractModel):
             if not taxes:
                 continue
 
-            target_tax_amount_currency = taxes_to_tax_amount_currency[taxes]
+            delta_tax_amount_currency = taxes_to_tax_amount_currency[taxes] - values['tax_amount_currency']
+            if currency.is_zero(delta_tax_amount_currency):
+                continue
+
+            # Keep the computed tax contributions, especially negative allowances.
+            # Only the rounding difference with the XML needs to be distributed.
             target_factors = [
                 {
                     'factor': tax_data['raw_tax_amount_currency'],
@@ -1912,12 +1994,12 @@ class AccountEdiCommon(models.AbstractModel):
             ]
             amounts_to_distribute = AccountTax._distribute_delta_amount_smoothly(
                 precision_digits=currency.decimal_places,
-                delta_amount=target_tax_amount_currency,
+                delta_amount=delta_tax_amount_currency,
                 target_factors=target_factors,
             )
             for target_factor, amount_to_distribute in zip(target_factors, amounts_to_distribute):
                 tax_data = target_factor['tax_data']
-                tax_data['tax_amount_currency'] = amount_to_distribute
+                tax_data['tax_amount_currency'] += amount_to_distribute
 
         AccountTax._add_accounting_data_in_base_lines_tax_details(base_lines, invoice.company_id, include_caba_tags=invoice.always_tax_exigible)
         tax_results = AccountTax._prepare_tax_lines(base_lines, invoice.company_id, tax_lines=tax_lines)

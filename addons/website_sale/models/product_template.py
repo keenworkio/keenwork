@@ -206,6 +206,14 @@ class ProductTemplate(models.Model):
                 """, RARE_DELIMITER))
         return super()._auto_init()
 
+    website_message_ids = fields.One2many(
+        domain=lambda self: [
+            ('model', '=', self._name),
+            ('message_type', '=', 'comment'),
+            ('rating_ids', '!=', False)
+        ]
+    )
+
     #=== COMPUTE METHODS ===#
 
     @api.depends('is_published')
@@ -1142,7 +1150,7 @@ class ProductTemplate(models.Model):
         if query_params:
             url = f'{url}?{urls.url_encode(query_params)}'
 
-        return url
+        return self.env['ir.http']._url_for(url) if request else url
 
     def _mail_get_operation_for_mail_message_operation(self, message_operation):
         if (

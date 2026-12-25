@@ -37,19 +37,18 @@ class AccountEdiCii(models.AbstractModel):
             vals['partner_shipping'] = vals['customer'].child_ids.filtered(lambda p: p.type == 'delivery')[:1] or vals['customer']
 
         vals['base_lines'], vals['tax_lines'] = invoice._get_rounded_base_and_tax_lines()
+        self._invoice_collapse_base_lines_composition(vals)
 
         self._turn_price_unit_positive(vals)
         self._cii_extract_cash_rounding_lines(vals)
         self._cii_extract_early_pay_discount_lines(vals)
 
         # [BR-IC-11] An intra-community supply needs a delivery date (BT-72) or an invoicing period (BG-14).
-        # The invoicing period is only exported when every line has a start and an end date: it then goes from the
-        # earliest start to the latest end, so that it contains every line period (PEPPOL-EN16931-R110/R111), and
-        # the delivery date is not needed. The due date is never used: it is a payment deadline, not a period end.
-        line_periods = [(base_line.get('deferred_start_date'), base_line.get('deferred_end_date')) for base_line in vals['base_lines']]
-        if line_periods and all(start_date and end_date for start_date, end_date in line_periods):
-            start_dates, end_dates = zip(*line_periods)
-            self._cii_add_values_billing_dates(vals, min(start_dates), max(end_dates))
+        # When every line has a period, the invoicing period is exported and the delivery date is not needed.
+        # The due date is never used: it is a payment deadline, not a period end.
+        start_date, end_date = self._get_invoice_period_dates(vals['base_lines'])
+        if start_date or end_date:
+            self._cii_add_values_billing_dates(vals, start_date, end_date)
             self._cii_add_values_delivery_date(vals, None)
         else:
             self._cii_add_values_billing_dates(vals, None, None)
@@ -1553,6 +1552,8 @@ class AccountEdiCii(models.AbstractModel):
         self._import_invoice_post_processing(collected_values)
 
     def _cii_import_invoice(self, invoice, file_data, new=False):
+        if invoice.invoice_line_ids:
+            return invoice._reason_cannot_decode_has_invoice_lines()
 
         collected_values = self._import_cii_init_collected_values(invoice, file_data)
 

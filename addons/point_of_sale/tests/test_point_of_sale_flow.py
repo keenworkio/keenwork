@@ -220,6 +220,44 @@ class TestPointOfSaleFlow(CommonPosTest):
                 with self.assertRaises(ValidationError, msg="You cannot refund more than the original order."):
                     line.qty = -3
 
+    def test_backend_refund_edit_qty_keeps_refund_sign(self):
+        """ Editing the quantity of a backend refund line must keep the refund
+        amounts positive, like the lines created by refund(), so that the margin
+        of the refund stays negative."""
+        self.pos_config_usd.open_ui()
+        self.ten_dollars_with_10_incl.standard_price = 5
+        self.twenty_dollars_with_15_incl.standard_price = 10
+
+        order, _ = self.create_backend_pos_order({
+            'line_data': [
+                {'product_id': self.ten_dollars_with_10_incl.product_variant_id.id, 'qty': 6},
+                {'product_id': self.twenty_dollars_with_15_incl.product_variant_id.id, 'qty': 2},
+            ],
+            'payment_data': [
+                {'payment_method_id': self.cash_payment_method.id, 'amount': 100},
+            ]
+        })
+
+        refund_action = order.refund()
+        refund = self.env['pos.order'].browse(refund_action['res_id'])
+
+        with Form(refund) as refund_form:
+            with refund_form.lines.edit(0) as line:
+                line.qty = -1
+        refund = refund_form.save()
+
+        edited_line, untouched_line = refund.lines
+        self.assertAlmostEqual(edited_line.price_subtotal_incl, 10.0)
+        self.assertAlmostEqual(edited_line.price_subtotal, 9.09)
+        self.assertAlmostEqual(untouched_line.price_subtotal_incl, 40.0)
+        self.assertAlmostEqual(untouched_line.price_subtotal, 34.78)
+        self.assertAlmostEqual(refund.amount_total, -50.0)
+
+        refund._compute_total_cost_in_real_time()
+        self.assertAlmostEqual(edited_line.margin, -4.09)
+        self.assertAlmostEqual(untouched_line.margin, -14.78)
+        self.assertAlmostEqual(refund.margin, -18.87)
+
     def test_order_to_picking(self):
         """
             In order to test the Point of Sale in module, I will do three orders
@@ -1504,6 +1542,67 @@ class TestPointOfSaleFlow(CommonPosTest):
         self.assertRecordValues(account_moves.sorted(), [
             {'amount_total': 50},
             {'amount_total': 500},
+        ])
+
+    def test_split_cash_change_reconciliation(self):
+        """Test that split cash payment with change in an invoiced order reconciles properly upon session closing."""
+        cash_pm = self.pos_config_usd.payment_method_ids.filtered('is_cash_count')
+        cash_pm.write({'split_transactions': True})
+        self.pos_config_usd.open_ui()
+        pos_session = self.pos_config_usd.current_session_id
+        cash_payment_method = pos_session.payment_method_ids.filtered('is_cash_count')[:1]
+
+        product_order = {
+            'amount_paid': 150,
+            'amount_return': -50,
+            'amount_tax': 0,
+            'amount_total': 100,
+            'date_order': fields.Datetime.to_string(fields.Datetime.now()),
+            'fiscal_position_id': False,
+            'pricelist_id': self.pos_config_usd.pricelist_id.id,
+            'lines': [Command.create({
+                'discount': 0,
+                'pack_lot_ids': [],
+                'price_unit': 100.0,
+                'product_id': self.product.id,
+                'price_subtotal': 100.0,
+                'price_subtotal_incl': 100.0,
+                'tax_ids': [[6, False, []]],
+                'qty': 1,
+            })],
+            'name': 'Order Split Cash Change',
+            'partner_id': self.partner.id,
+            'session_id': pos_session.id,
+            'sequence_number': 2,
+            'payment_ids': [Command.create({
+                'amount': 150,
+                'name': fields.Datetime.now(),
+                'payment_method_id': cash_payment_method.id,
+            })],
+            'uuid': '12347-123-1234',
+            'user_id': self.env.uid,
+            'to_invoice': True,
+        }
+        pos_order_id = self.env['pos.order'].sync_from_ui([product_order])['pos.order'][0]['id']
+        pos_order = self.env['pos.order'].browse(pos_order_id)
+        self.assertTrue(pos_order.is_invoiced)
+
+        # Before closing, intermediate payment move exists
+        payment_move = pos_order.payment_ids.account_move_id
+        self.assertEqual(len(payment_move), 1)
+
+        # Close session
+        pos_session.post_closing_cash_details(100)
+        pos_session.close_session_from_ui()
+
+        # Check reconciliation: both intermediate payment line and closing session lines on pos receivable account must be reconciled
+        pos_receivable_account = pos_session.company_id.account_default_pos_receivable_account_id
+        intermediate_receivable_line = payment_move.line_ids.filtered(lambda l: l.account_id == pos_receivable_account)
+        closing_receivable_lines = pos_session.move_id.line_ids.filtered(lambda l: l.account_id == pos_receivable_account)
+        self.assertRecordValues(intermediate_receivable_line, [{'debit': 100.0, 'credit': 0.0, 'reconciled': True}])
+        self.assertRecordValues(closing_receivable_lines.sorted('balance'), [
+            {'debit': 0.0, 'credit': 150.0, 'reconciled': True},
+            {'debit': 50.0, 'credit': 0.0, 'reconciled': True},
         ])
 
     def test_refund_qty_refund_cancel(self):
@@ -2812,6 +2911,131 @@ class TestPointOfSaleFlow(CommonPosTest):
         self.assertTrue(reversal_receivable_entry.reconciled)
         self.assertEqual(customer_account_receivable_entry.reconciled_lines_ids, reversal_receivable_entry)
 
+    def test_reinvoice_order_after_session_closed(self):
+        """Re-invoicing an order whose invoice was deleted after closing must only
+        reverse the closing entry if that entry booked the order's sale."""
+        order_data = {
+            'line_data': [
+                {'product_id': self.twenty_dollars_with_10_incl.product_variant_id.id},
+            ],
+            'payment_data': [
+                {'payment_method_id': self.credit_payment_method.id, 'amount': 20},
+            ],
+            'order_data': {
+                'partner_id': self.partner.id,
+            },
+        }
+
+        def partner_balance():
+            return sum(self.env['account.move.line'].search([
+                ('partner_id', '=', self.partner.id),
+                ('account_id', '=', self.partner.property_account_receivable_id.id),
+                ('parent_state', '=', 'posted'),
+            ]).mapped('balance'))
+
+        def delete_invoice(order):
+            invoice = order.account_move
+            invoice.button_draft()
+            invoice.unlink()
+
+        self.pos_config_usd.open_ui()
+        current_session = self.pos_config_usd.current_session_id
+        order_invoiced, _ = self.create_backend_pos_order({
+            **order_data,
+            'order_data': {**order_data['order_data'], 'to_invoice': True},
+        })
+        order_not_invoiced, _ = self.create_backend_pos_order(order_data)
+        self.assertTrue(order_invoiced.account_move)
+        self.assertFalse(order_not_invoiced.account_move)
+        current_session.close_session_from_ui()
+        self.assertEqual(current_session.state, 'closed')
+        self.assertTrue(current_session.move_id)
+        self.assertEqual(partner_balance(), 40)
+
+        # Invoiced at closing: the closing entry never booked it, nothing to reverse
+        delete_invoice(order_invoiced)
+        order_invoiced.action_pos_order_invoice()
+        self.assertTrue(order_invoiced.account_move)
+        self.assertFalse(order_invoiced.reversed_move_ids)
+        self.assertEqual(partner_balance(), 40)
+
+        # Invoiced after closing: reversed once, not again when re-invoiced
+        order_not_invoiced.action_pos_order_invoice()
+        self.assertEqual(len(order_not_invoiced.reversed_move_ids), 1)
+        self.assertEqual(partner_balance(), 40)
+        delete_invoice(order_not_invoiced)
+        order_not_invoiced.action_pos_order_invoice()
+        self.assertEqual(len(order_not_invoiced.reversed_move_ids), 1)
+        self.assertEqual(partner_balance(), 40)
+
+    def test_reinvoice_order_invoiced_from_wizard_after_session_closed(self):
+        """An order invoiced from the "Create Invoices" wizard while its session is open is
+        left out of the closing entry, so re-invoicing it after closing reverses nothing."""
+        order_data = {
+            'line_data': [
+                {'product_id': self.twenty_dollars_with_10_incl.product_variant_id.id},
+            ],
+            'payment_data': [
+                {'payment_method_id': self.credit_payment_method.id, 'amount': 20},
+            ],
+            'order_data': {
+                'partner_id': self.partner.id,
+            },
+        }
+        self.pos_config_usd.open_ui()
+        current_session = self.pos_config_usd.current_session_id
+        order, _ = self.create_backend_pos_order(order_data)
+        # Uninvoiced order so that the session has a closing entry
+        self.create_backend_pos_order(order_data)
+        self.env['pos.make.invoice'].create({}).with_context(active_ids=order.ids).action_create_invoices()
+        self.assertTrue(order.account_move)
+        self.assertTrue(order.to_invoice)
+        current_session.close_session_from_ui()
+        self.assertEqual(current_session.state, 'closed')
+        self.assertTrue(current_session.move_id)
+
+        invoice = order.account_move
+        invoice.button_draft()
+        invoice.unlink()
+        order.action_pos_order_invoice()
+        self.assertTrue(order.account_move)
+        self.assertFalse(order.reversed_move_ids)
+        receivable_lines = self.env['account.move.line'].search([
+            ('partner_id', '=', self.partner.id),
+            ('account_id', '=', self.partner.property_account_receivable_id.id),
+            ('parent_state', '=', 'posted'),
+        ])
+        self.assertEqual(sum(receivable_lines.mapped('balance')), 40)
+
+    def test_invoice_wizard_after_session_closed(self):
+        """An order invoiced from the "Create Invoices" wizard after its session is closed
+        must reverse the closing entry, which booked its sale."""
+        self.pos_config_usd.open_ui()
+        current_session = self.pos_config_usd.current_session_id
+        order, _ = self.create_backend_pos_order({
+            'line_data': [
+                {'product_id': self.twenty_dollars_with_10_incl.product_variant_id.id},
+            ],
+            'payment_data': [
+                {'payment_method_id': self.credit_payment_method.id, 'amount': 20},
+            ],
+            'order_data': {
+                'partner_id': self.partner.id,
+            },
+        })
+        current_session.close_session_from_ui()
+        self.assertEqual(current_session.state, 'closed')
+
+        self.env['pos.make.invoice'].create({}).with_context(active_ids=order.ids).action_create_invoices()
+        self.assertTrue(order.account_move)
+        self.assertEqual(len(order.reversed_move_ids), 1)
+        receivable_lines = self.env['account.move.line'].search([
+            ('partner_id', '=', self.partner.id),
+            ('account_id', '=', self.partner.property_account_receivable_id.id),
+            ('parent_state', '=', 'posted'),
+        ])
+        self.assertEqual(sum(receivable_lines.mapped('balance')), 20)
+
     def test_add_two_lines_with_same_uuid_through_sync_from_ui(self):
         """Test that adding two lines with the same UUID doesn't cause issues."""
         self.pos_config_usd.open_ui()
@@ -3661,3 +3885,38 @@ class TestPointOfSaleFlow(CommonPosTest):
 
         self.assertEqual(order.picking_ids.state, 'done')
         self.assertFalse(order.picking_ids.message_ids.filtered(lambda m: m.subtype_id == self.env.ref('mail.mt_comment')))
+
+    def test_pos_invoice_in_multiple_active_company(self):
+        """ Invoicing with another active company uses the order company's receivable and reconciles the reversal. """
+        company_a = self.env.company
+        company_b = self.setup_other_company(name='Company B')['company']
+        partner_a = self.env['res.partner'].create({'name': 'Partner A'})
+        receivable_account = partner_a.with_company(company_a).property_account_receivable_id
+
+        self.pos_config_usd.open_ui()
+        session = self.pos_config_usd.current_session_id
+        order, _ = self.create_backend_pos_order({
+            'order_data': {
+                'partner_id': partner_a.id,
+            },
+            'line_data': [
+                {'product_id': self.twenty_dollars_with_15_incl.product_variant_id.id},
+            ],
+            'payment_data': [
+                {'payment_method_id': self.credit_payment_method.id, 'amount': 20},
+            ],
+        })
+        self.assertEqual(order.state, 'paid')
+        session.close_session_from_ui()
+        self.assertEqual(session.state, 'closed')
+
+        order.with_context(allowed_company_ids=[company_b.id, company_a.id]).action_pos_order_invoice()
+
+        session_line = session.move_id.line_ids.filtered(lambda l: l.partner_id == partner_a)
+        reversal_line = order.reversed_move_ids.line_ids.filtered(lambda l: l.account_id == receivable_account)
+        invoice_line = order.account_move.line_ids.filtered(lambda l: l.display_type == 'payment_term')
+        self.assertRecordValues(session_line + reversal_line + invoice_line, [
+            {'account_id': receivable_account.id, 'reconciled': True, 'reconciled_lines_ids': reversal_line.ids, 'amount_residual': 0},
+            {'account_id': receivable_account.id, 'reconciled': True, 'reconciled_lines_ids': session_line.ids, 'amount_residual': 0},
+            {'account_id': receivable_account.id, 'reconciled': False, 'reconciled_lines_ids': [], 'amount_residual': 20},
+        ])

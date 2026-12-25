@@ -3,7 +3,7 @@
 
 import odoo
 
-from odoo import fields
+from odoo import Command, fields
 from odoo.addons.point_of_sale.tests.common import TestPoSCommon
 from odoo.exceptions import ValidationError
 from freezegun import freeze_time
@@ -853,6 +853,46 @@ class TestPoSBasicConfig(TestPoSCommon):
         self.assertEqual(session.cash_register_balance_start, amount_paid)
         self.assertEqual(session.cash_register_balance_end_real, amount_paid)
         self.assertEqual(self.config.last_session_closing_cash, amount_paid)
+
+    def test_close_session_with_only_future_preset_paid_orders(self):
+        preset = self.env['pos.preset'].create({'name': 'Delivery'})
+        future = fields.Datetime.now() + timedelta(days=1)
+
+        def create_order(lines, payments, state=None):
+            order = self._create_orders([{
+                'pos_order_lines_ui_args': lines,
+                'payments': payments,
+                'pos_order_ui_args': {'state': state} if state else {},
+            }])
+            order = next(iter(order.values()))
+            order.write({'preset_id': preset.id, 'preset_time': future})
+            return order
+
+        self.open_new_session(0)
+        session = self.pos_session
+        paid = create_order([(self.product1, 1)], [(self.bank_pm1, 10)])
+        draft = create_order([(self.product1, 1)], [], state='draft')
+        self.assertTrue(session.close_session_from_ui()['successful'])
+        self.assertEqual(session.state, 'closed')
+        self.assertTrue(session.move_id)
+        self.assertEqual(paid.state, 'done')
+        self.assertEqual(draft.state, 'draft')
+        self.assertFalse(draft.session_id)
+
+        self.open_new_session(0)
+        session = self.pos_session
+        refund = create_order([(self.product1, -1)], [(self.bank_pm1, -10)])
+        self.assertTrue(session.close_session_from_ui()['successful'])
+        self.assertTrue(session.move_id)
+        self.assertEqual(refund.state, 'done')
+
+        self.open_new_session(0)
+        session = self.pos_session
+        draft = create_order([(self.product1, 1)], [], state='draft')
+        self.assertTrue(session.close_session_from_ui()['successful'])
+        self.assertEqual(session.state, 'closed')
+        self.assertFalse(session.move_id)
+        self.assertEqual(draft.state, 'draft')
 
     def test_start_balance_with_two_pos(self):
         """ When having several POS with cash control, this tests ensures that each POS has its correct opening amount """
@@ -1807,3 +1847,33 @@ class TestPoSBasicConfig(TestPoSCommon):
         open_session_lines = open_session.statement_line_ids
         open_session.try_cash_in_out('out', 50, 'withdrawal', False, {'translatedType': 'out'})
         self.assertEqual((open_session.statement_line_ids - open_session_lines).amount, -50)
+
+    def test_close_session_negative_bank_total_with_bank_account_payment_method(self):
+        method_needing_bank = self.env['account.payment.method'].sudo().create({
+            'name': 'Needs Bank Account',
+            'code': 'needs_bank_account',
+            'payment_type': 'outbound',
+        })
+        self.bank_pm1.journal_id.outbound_payment_method_line_ids = [
+            Command.create({'payment_method_id': method_needing_bank.id, 'sequence': 0}),
+        ]
+
+        self.open_new_session()
+        self.env['pos.order'].sync_from_ui([
+            self.create_ui_order_data([(self.product1, -10)], payments=[(self.bank_pm1, -100)]),
+            self.create_ui_order_data([(self.product1, 4)], payments=[(self.bank_pm1, 40)]),
+            # Split: refund 20 to a customer
+            self.create_ui_order_data([(self.product2, -1)], customer=self.customer, payments=[(self.bank_split_pm1, -20)]),
+        ])
+        with unittest.mock.patch.object(
+            self.env.registry['account.payment'], '_get_method_codes_needing_bank_account',
+            return_value=['needs_bank_account'],
+        ):
+            self.pos_session.close_session_from_ui()
+
+        self.assertEqual(self.pos_session.state, 'closed')
+        payments = self.env['account.payment'].search([('pos_session_id', '=', self.pos_session.id)])
+        self.assertRecordValues(payments.sorted('amount'), [
+            {'amount': 20.0, 'payment_type': 'outbound', 'payment_method_code': 'manual', 'partner_id': self.customer.id},
+            {'amount': 60.0, 'payment_type': 'outbound', 'payment_method_code': 'manual', 'partner_id': False},
+        ])
